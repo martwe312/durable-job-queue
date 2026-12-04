@@ -8,7 +8,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Union
 
 
 @dataclass(frozen=True)
@@ -50,6 +50,16 @@ class Queue:
                     ON jobs (ready_at, id) WHERE status = 'queued';
                 CREATE INDEX IF NOT EXISTS jobs_leased
                     ON jobs (lease_until, id) WHERE status = 'running';
+                CREATE INDEX IF NOT EXISTS jobs_dead
+                    ON jobs (id) WHERE status = 'dead';
+                CREATE TABLE IF NOT EXISTS job_replays (
+                    id INTEGER PRIMARY KEY,
+                    job_id INTEGER NOT NULL REFERENCES jobs (id),
+                    replayed_at REAL NOT NULL,
+                    previous_attempts INTEGER NOT NULL,
+                    previous_error TEXT
+                );
+                CREATE INDEX IF NOT EXISTS job_replays_job ON job_replays (job_id, id);
             """)
         finally:
             connection.close()
@@ -57,6 +67,7 @@ class Queue:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=5, isolation_level=None)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
     @contextmanager
@@ -190,6 +201,57 @@ class Queue:
                 (job_id,),
             ).fetchone()
             return dict(row) if row is not None else None
+        finally:
+            connection.close()
+
+    def list_dead(self, *, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return terminally failed jobs in descending job ID order."""
+        if type(limit) is not int or not 1 <= limit <= 2 ** 63 - 1:
+            raise ValueError("limit must be a positive SQLite integer")
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                """SELECT id, kind, attempts, max_attempts, last_error
+                   FROM jobs WHERE status = 'dead' ORDER BY id DESC LIMIT ?""",
+                (limit,),
+            )
+            return [dict(row) for row in rows]
+        finally:
+            connection.close()
+
+    def replay_dead(self, job_id: int) -> bool:
+        """Requeue a dead job with a fresh attempt budget and the original ID."""
+        with self._write() as connection:
+            job = connection.execute(
+                "SELECT attempts, last_error FROM jobs WHERE id = ? AND status = 'dead'",
+                (job_id,),
+            ).fetchone()
+            if job is None:
+                return False
+            now = self.clock()
+            connection.execute(
+                """INSERT INTO job_replays (job_id, replayed_at, previous_attempts, previous_error)
+                   VALUES (?, ?, ?, ?)""",
+                (job_id, now, job["attempts"], job["last_error"]),
+            )
+            connection.execute(
+                """UPDATE jobs SET status = 'queued', attempts = 0, ready_at = ?,
+                       lease_token = NULL, lease_until = NULL, last_error = NULL
+                   WHERE id = ?""",
+                (now, job_id),
+            )
+            return True
+
+    def replay_history(self, job_id: int) -> List[Dict[str, Any]]:
+        """Return archived failure details in replay order."""
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                """SELECT replayed_at, previous_attempts, previous_error
+                   FROM job_replays WHERE job_id = ? ORDER BY id""",
+                (job_id,),
+            )
+            return [dict(row) for row in rows]
         finally:
             connection.close()
 

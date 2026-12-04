@@ -1,10 +1,18 @@
+import json
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 
 from jobqueue import Queue, run_once
+
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class QueueTests(unittest.TestCase):
@@ -122,6 +130,76 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(run_once(self.queue, {"email": handler}), "failed")
         self.assertEqual(self.queue.status(job_id)["last_error"], "RuntimeError: provider unavailable")
         self.assertEqual(run_once(self.queue, {"email": handler}), "idle")
+
+    def test_operator_cli_replays_an_old_database_with_the_original_job_id(self):
+        job_id = self.queue.enqueue("email", {}, max_attempts=1, dedupe_key="send-once")
+        active = self.queue.claim()
+        self.queue.fail(active, "upstream unavailable")
+        with closing(sqlite3.connect(self.path)) as connection, connection:
+            connection.execute("DROP TABLE job_replays")
+            connection.execute("DROP INDEX jobs_dead")
+
+        def admin(*args):
+            return subprocess.run(
+                [sys.executable, "queue_admin.py", str(self.path), *args],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+
+        dead = admin("dead", "--limit", "1")
+        self.assertEqual(dead.returncode, 0, dead.stderr)
+        self.assertEqual([entry["id"] for entry in json.loads(dead.stdout)], [job_id])
+        replay = admin("replay", str(job_id))
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(json.loads(replay.stdout), {"job_id": job_id, "requeued": True})
+        self.assertEqual(admin("replay", str(job_id)).returncode, 1)
+        history = admin("history", str(job_id))
+        self.assertEqual(history.returncode, 0, history.stderr)
+        archived = json.loads(history.stdout)
+        self.assertEqual(len(archived), 1)
+        self.assertEqual(archived[0]["previous_error"], "upstream unavailable")
+        self.assertEqual(archived[0]["previous_attempts"], 1)
+
+        self.now = archived[0]["replayed_at"]
+        job = self.queue.claim()
+        self.assertEqual(job.id, job_id)
+        self.assertEqual(job.attempt, 1)
+        self.assertFalse(self.queue.ack(active))
+        self.assertTrue(self.queue.ack(job))
+        self.assertEqual(self.queue.enqueue("email", {}, max_attempts=1, dedupe_key="send-once"), job_id)
+
+    def test_only_one_operator_can_replay_a_dead_job(self):
+        job_id = self.queue.enqueue("email", {}, max_attempts=1)
+        self.queue.fail(self.queue.claim(), "failed")
+        operators = [Queue(self.path, clock=lambda: self.now) for _ in range(2)]
+        start = Barrier(len(operators), timeout=5)
+
+        def replay(operator):
+            start.wait()
+            return operator.replay_dead(job_id)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(list(pool.map(replay, operators)), [True, False])
+        self.assertEqual(len(self.queue.replay_history(job_id)), 1)
+
+    def test_an_exited_worker_leaves_a_recoverable_lease(self):
+        job_id = self.queue.enqueue("email", {})
+        worker = subprocess.run(
+            [sys.executable, "-c", """
+import os
+import sys
+from jobqueue import Queue
+job = Queue(sys.argv[1], clock=lambda: 100.0).claim(lease_seconds=2)
+os._exit(40 if job is not None else 41)
+""", str(self.path)],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+        self.assertEqual(worker.returncode, 40, worker.stderr)
+        self.assertIsNone(self.queue.claim())
+        self.now += 2
+        recovered = self.queue.claim()
+        self.assertEqual(recovered.id, job_id)
+        self.assertEqual(recovered.attempt, 2)
+        self.assertTrue(self.queue.ack(recovered))
 
 
 if __name__ == "__main__":
